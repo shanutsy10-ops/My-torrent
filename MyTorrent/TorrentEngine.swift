@@ -401,11 +401,11 @@ final class TorrentEngine {
             let bIsIPv4 = !b.host.contains(":")
             return aIsIPv4 && !bIsIPv4
         }
-        let candidates = Array(sortedPeers.prefix(30))
+        let candidates = Array(sortedPeers.prefix(60))
         var index = 0
         while index < candidates.count {
             if Task.isCancelled { throw TorrentError.cancelled }
-            let batch = Array(candidates[index..<min(index + 6, candidates.count)])
+            let batch = Array(candidates[index..<min(index + 8, candidates.count)])
             index += batch.count
 
             let result: TorrentMetadata? = await withTaskGroup(of: TorrentMetadata?.self) { group -> TorrentMetadata? in
@@ -436,7 +436,42 @@ final class TorrentEngine {
                 )
             }
         }
+        // Peers would not share the info. As a last resort, ask a public
+        // torrent cache for the metadata by info hash, and verify the hash
+        // matches the magnet link before using it.
+        onStatus("Peers didn't give the info. Trying torrent cache…")
+        if let cached = try? await fetchMetadataFromCache(magnet: magnet) {
+            return cached
+        }
         throw TorrentError.metadataFailed
+    }
+
+    private static func fetchMetadataFromCache(magnet: MagnetLink) async throws -> TorrentMetadata {
+        let hex = magnet.infoHashHex.uppercased()
+        guard let url = URL(string: "https://itorrents.org/torrent/\(hex).torrent") else {
+            throw TorrentError.metadataFailed
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue("MyTorrent/1.2", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw TorrentError.metadataFailed
+        }
+        let metadata = try TorrentMetadata.fromTorrentFile(data)
+        guard metadata.infoHash == magnet.infoHash else {
+            throw TorrentError.metadataFailed
+        }
+        return TorrentMetadata(
+            infoHash: metadata.infoHash,
+            name: metadata.name,
+            pieceLength: metadata.pieceLength,
+            pieceHashes: metadata.pieceHashes,
+            files: metadata.files,
+            totalLength: metadata.totalLength,
+            trackers: magnet.trackers.isEmpty ? fallbackTrackers : magnet.trackers,
+            infoData: metadata.infoData
+        )
     }
 
     private static func fetchMetadata(from address: PeerAddress, magnet: MagnetLink) async throws -> TorrentMetadata {

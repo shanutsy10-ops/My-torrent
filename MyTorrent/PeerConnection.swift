@@ -157,7 +157,21 @@ final class PeerConnection {
         message.append(TrackerClient.peerID)
         try await send(message)
 
-        let reply = try await readExact(68)
+        let reply = try await withThrowingTaskGroup(of: Data.self) { group in
+            group.addTask { [self] in
+                try await readExact(68)
+            }
+            group.addTask { [self] in
+                try await Task.sleep(nanoseconds: 10_000_000_000)
+                close()
+                throw TorrentError.timeout
+            }
+            guard let result = try await group.next() else {
+                throw TorrentError.timeout
+            }
+            group.cancelAll()
+            return result
+        }
         guard reply[0] == 19,
               String(decoding: reply[1..<20], as: UTF8.self) == "BitTorrent protocol",
               Data(reply[28..<48]) == infoHash else {
@@ -208,7 +222,9 @@ final class PeerConnection {
     func sendExtendedHandshake() async throws {
         let dict = BencodeValue.dict([
             "m": .dict(["ut_metadata": .int(1)]),
-            "v": .bytes(Data("MyTorrent 1.0".utf8))
+            "p": .int(6881),
+            "reqq": .int(250),
+            "v": .bytes(Data("MyTorrent 1.2".utf8))
         ])
         var payload = Data([0])
         payload.append(dict.encoded())
