@@ -382,6 +382,11 @@ final class TorrentEngine {
 
     static func fetchMetadata(for magnet: MagnetLink, onStatus: @Sendable (String) -> Void = { _ in }) async throws -> TorrentMetadata {
         let trackers = magnet.trackers.isEmpty ? fallbackTrackers : magnet.trackers
+        // Fast path: public torrent cache usually has the info immediately.
+        onStatus("Getting torrent info…")
+        if let cached = try? await fetchMetadataFromCache(magnet: magnet) {
+            return cached
+        }
         onStatus("Contacting \(trackers.count) tracker(s)…")
         // left must not be 0 here: trackers treat that as a seeder and may
         // only return leechers, who might not have the torrent info.
@@ -392,7 +397,9 @@ final class TorrentEngine {
             left: 1
         )
         onStatus("Found \(peers.count) peer(s). Asking for torrent info…")
-        guard !peers.isEmpty else { throw TorrentError.noPeers }
+        guard !peers.isEmpty else {
+            throw TorrentError.noPeers
+        }
 
         // Race peers in parallel batches; the first one to deliver the
         // metadata wins, so one slow or dead peer cannot block the rest.
