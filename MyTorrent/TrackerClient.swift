@@ -55,9 +55,14 @@ enum TrackerClient {
     ) async throws -> [PeerAddress] {
         func percentEncode(_ data: Data) -> String {
             data.map { byte -> String in
-                let scalar = UnicodeScalar(byte)
-                if CharacterSet.alphanumerics.contains(scalar) || "-_.~".contains(Character(scalar)) {
-                    return String(Character(scalar))
+                // ASCII letters/digits only. Checking Unicode alphanumerics
+                // here would let bytes like 0xFB (û) through unencoded,
+                // corrupting the info hash sent to HTTP trackers.
+                let isASCIIAlphanumeric = (48...57).contains(byte)
+                    || (65...90).contains(byte)
+                    || (97...122).contains(byte)
+                if isASCIIAlphanumeric || "-_.~".contains(Character(UnicodeScalar(byte))) {
+                    return String(Character(UnicodeScalar(byte)))
                 }
                 return String(format: "%%%02X", byte)
             }.joined()
