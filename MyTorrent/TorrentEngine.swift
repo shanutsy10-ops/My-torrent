@@ -399,7 +399,7 @@ final class TorrentEngine {
             let batch = Array(candidates[index..<min(index + 6, candidates.count)])
             index += batch.count
 
-            let result = await withTaskGroup(of: TorrentMetadata?.self) { group in
+            let result: TorrentMetadata? = await withTaskGroup(of: TorrentMetadata?.self) { group -> TorrentMetadata? in
                 for address in batch {
                     group.addTask {
                         try? await fetchMetadata(from: address, magnet: magnet)
