@@ -21,6 +21,7 @@ struct TorrentItem: Identifiable {
     var speedBytesPerSecond: Double = 0
     var state: TorrentState = .paused
     var errorMessage: String?
+    var statusDetail: String?
     var files: [TorrentFileEntry] = []
 
     var progress: Double {
@@ -96,7 +97,7 @@ final class TorrentManager: ObservableObject {
             tasks[id] = Task { [weak self] in
                 guard let self else { return }
                 do {
-                    let metadata = try await TorrentEngine.fetchMetadata(for: magnet)
+                    let metadata = try await self.fetchMetadataWithTimeout(magnet, id: id)
                     self.register(metadata: metadata)
                     self.startDownload(id: id)
                 } catch is CancellationError {
@@ -139,6 +140,27 @@ final class TorrentManager: ObservableObject {
         }
     }
 
+    private func fetchMetadataWithTimeout(_ magnet: MagnetLink, id: String) async throws -> TorrentMetadata {
+        try await withThrowingTaskGroup(of: TorrentMetadata.self) { group in
+            group.addTask {
+                try await TorrentEngine.fetchMetadata(for: magnet) { status in
+                    Task { @MainActor [weak self] in
+                        self?.update(id: id) { $0.statusDetail = status }
+                    }
+                }
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 75_000_000_000)
+                throw TorrentError.metadataFailed
+            }
+            guard let result = try await group.next() else {
+                throw TorrentError.metadataFailed
+            }
+            group.cancelAll()
+            return result
+        }
+    }
+
     private func register(metadata: TorrentMetadata) {
         let id = metadata.infoHashHex
         metadataByID[id] = metadata
@@ -150,6 +172,7 @@ final class TorrentManager: ObservableObject {
             items[index].totalPieces = metadata.pieceCount
             items[index].files = metadata.files
             items[index].errorMessage = nil
+            items[index].statusDetail = nil
         } else {
             items.insert(
                 TorrentItem(

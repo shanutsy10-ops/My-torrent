@@ -199,6 +199,12 @@ struct TorrentRow: View {
             .font(.caption)
             .foregroundStyle(.secondary)
 
+            if let detail = item.statusDetail, item.state == .fetchingInfo {
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             if let error = item.errorMessage {
                 Text(error)
                     .font(.caption)

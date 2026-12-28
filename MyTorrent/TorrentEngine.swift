@@ -380,19 +380,28 @@ final class TorrentEngine {
 
     // MARK: - Magnet metadata (BEP 9)
 
-    static func fetchMetadata(for magnet: MagnetLink) async throws -> TorrentMetadata {
+    static func fetchMetadata(for magnet: MagnetLink, onStatus: @Sendable (String) -> Void = { _ in }) async throws -> TorrentMetadata {
         let trackers = magnet.trackers.isEmpty ? fallbackTrackers : magnet.trackers
+        onStatus("Contacting \(trackers.count) tracker(s)…")
+        // left must not be 0 here: trackers treat that as a seeder and may
+        // only return leechers, who might not have the torrent info.
         let peers = await TrackerClient.fetchPeers(
             trackers: trackers,
             infoHash: magnet.infoHash,
             downloaded: 0,
-            left: 0
+            left: 1
         )
+        onStatus("Found \(peers.count) peer(s). Asking for torrent info…")
         guard !peers.isEmpty else { throw TorrentError.noPeers }
 
         // Race peers in parallel batches; the first one to deliver the
         // metadata wins, so one slow or dead peer cannot block the rest.
-        let candidates = Array(peers.shuffled().prefix(30))
+        let sortedPeers = peers.sorted { a, b in
+            let aIsIPv4 = !a.host.contains(":")
+            let bIsIPv4 = !b.host.contains(":")
+            return aIsIPv4 && !bIsIPv4
+        }
+        let candidates = Array(sortedPeers.prefix(30))
         var index = 0
         while index < candidates.count {
             if Task.isCancelled { throw TorrentError.cancelled }
@@ -434,7 +443,7 @@ final class TorrentEngine {
         let peer = PeerConnection(address: address)
         defer { peer.close() }
 
-        try await peer.connect(timeout: 10)
+        try await peer.connect(timeout: 8)
         let supportsExtensions = try await peer.handshake(infoHash: magnet.infoHash)
         guard supportsExtensions else { throw TorrentError.metadataFailed }
         try await peer.sendExtendedHandshake()
@@ -442,11 +451,11 @@ final class TorrentEngine {
 
         var peerMetadataID: UInt8?
         var metadataSize: Int?
-        var deadline = Date().addingTimeInterval(20)
+        var deadline = Date().addingTimeInterval(12)
 
         while peerMetadataID == nil || metadataSize == nil {
             guard Date() < deadline else { throw TorrentError.timeout }
-            guard let message = try await readWithTimeoutStatic(peer, seconds: 20) else { continue }
+            guard let message = try await readWithTimeoutStatic(peer, seconds: 12) else { continue }
             if message.id == 20, message.payload.first == 0 {
                 var parser = BencodeParser(Data(message.payload.dropFirst()))
                 let dict = try parser.parse()
@@ -476,11 +485,11 @@ final class TorrentEngine {
             payload.append(request.encoded())
             try await peer.sendMessage(id: 20, payload: payload)
 
-            deadline = Date().addingTimeInterval(20)
+            deadline = Date().addingTimeInterval(12)
             var received = false
             while !received {
                 guard Date() < deadline else { throw TorrentError.timeout }
-                guard let message = try await readWithTimeoutStatic(peer, seconds: 20) else { continue }
+                guard let message = try await readWithTimeoutStatic(peer, seconds: 12) else { continue }
                 guard message.id == 20, message.payload.first == 1 else { continue }
 
                 var parser = BencodeParser(Data(message.payload.dropFirst()))

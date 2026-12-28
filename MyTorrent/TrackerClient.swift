@@ -81,7 +81,7 @@ enum TrackerClient {
         }
 
         var request = URLRequest(url: url)
-        request.timeoutInterval = 15
+        request.timeoutInterval = 10
         request.setValue("MyTorrent/1.0", forHTTPHeaderField: "User-Agent")
 
         let (data, _) = try await URLSession.shared.data(for: request)
@@ -162,7 +162,7 @@ enum TrackerClient {
         connect.appendBigEndian(UInt32(0))
         connect.appendBigEndian(connectTransaction)
         try await send(connection, connect)
-        let connectReply = try await receive(connection, timeout: 10)
+        let connectReply = try await receive(connection, timeout: 6)
         guard connectReply.count >= 16,
               connectReply.readBigEndianUInt32(at: 0) == 0,
               connectReply.readBigEndianUInt32(at: 4) == connectTransaction else {
@@ -187,7 +187,7 @@ enum TrackerClient {
         announce.appendBigEndian(Int32(-1))                       // numwant
         announce.appendBigEndian(UInt16(6881))                    // port
         try await send(connection, announce)
-        let reply = try await receive(connection, timeout: 10)
+        let reply = try await receive(connection, timeout: 6)
         guard reply.count >= 20,
               reply.readBigEndianUInt32(at: 0) == 1,
               reply.readBigEndianUInt32(at: 4) == announceTransaction else {
