@@ -1,0 +1,74 @@
+name: Build MyTorrent IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Generate app icon
+        run: python3 scripts/make_icon.py
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build app for iPhone (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project MyTorrent.xcodeproj \
+            -scheme MyTorrent \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" 2>&1 | tee build.log
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/MyTorrent.app Payload/
+          zip -qry MyTorrent-unsigned.ipa Payload
+          ls -lh MyTorrent-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyTorrent-unsigned-ipa
+          path: MyTorrent-unsigned.ipa
+          retention-days: 30
+
+      - name: Report build failure as an issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "The IPA build failed. Last part of the build log:"
+            echo
+            echo '```'
+            tail -n 200 build.log 2>/dev/null || echo "No build log was produced."
+            echo '```'
+          } > issue-body.md
+          gh issue create \
+            --title "Build failed: ${{ github.sha }}" \
+            --body-file issue-body.md || true
