@@ -45,8 +45,9 @@ final class PeerConnection {
                     connection.start(queue: queue)
                 }
             }
-            group.addTask {
+            group.addTask { [self] in
                 try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                close()
                 throw TorrentError.timeout
             }
             _ = try await group.next()
@@ -206,7 +207,8 @@ final class PeerConnection {
     /// Sends the BEP 10 extended handshake.
     func sendExtendedHandshake() async throws {
         let dict = BencodeValue.dict([
-            "m": .dict(["ut_metadata": .int(1)])
+            "m": .dict(["ut_metadata": .int(1)]),
+            "v": .bytes(Data("MyTorrent 1.0".utf8))
         ])
         var payload = Data([0])
         payload.append(dict.encoded())

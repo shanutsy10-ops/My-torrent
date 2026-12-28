@@ -244,6 +244,7 @@ enum TrackerClient {
             }
             group.addTask {
                 try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                connection.cancel()
                 throw TorrentError.timeout
             }
             guard let result = try await group.next() else {

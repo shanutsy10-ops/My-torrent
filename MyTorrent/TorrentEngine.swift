@@ -69,6 +69,16 @@ final class TorrentEngine {
     private static let blockSize = 16 * 1024
     private static let maxPeers = 25
 
+    /// Used only when a magnet link or .torrent file contains no trackers,
+    /// since DHT is not supported yet.
+    static let fallbackTrackers = [
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://explodie.org:6969/announce",
+        "udp://tracker.moeking.me:6969/announce"
+    ]
+
     init(metadata: TorrentMetadata, downloadDirectory: URL) {
         self.metadata = metadata
         self.downloadDirectory = downloadDirectory
@@ -101,7 +111,7 @@ final class TorrentEngine {
         await verifyExistingPieces()
         if await store.isComplete { return }
 
-        guard !metadata.trackers.isEmpty else { throw TorrentError.noTrackers }
+        let trackers = metadata.trackers.isEmpty ? Self.fallbackTrackers : metadata.trackers
 
         var round = 0
         while !(await store.isComplete) {
@@ -111,7 +121,7 @@ final class TorrentEngine {
             let downloaded = await store.downloadedBytes
             let left = metadata.totalLength - downloaded
             let peers = await TrackerClient.fetchPeers(
-                trackers: metadata.trackers,
+                trackers: trackers,
                 infoHash: metadata.infoHash,
                 downloaded: downloaded,
                 left: left
@@ -371,21 +381,50 @@ final class TorrentEngine {
     // MARK: - Magnet metadata (BEP 9)
 
     static func fetchMetadata(for magnet: MagnetLink) async throws -> TorrentMetadata {
-        guard !magnet.trackers.isEmpty else { throw TorrentError.noTrackers }
+        let trackers = magnet.trackers.isEmpty ? fallbackTrackers : magnet.trackers
         let peers = await TrackerClient.fetchPeers(
-            trackers: magnet.trackers,
+            trackers: trackers,
             infoHash: magnet.infoHash,
             downloaded: 0,
             left: 0
         )
         guard !peers.isEmpty else { throw TorrentError.noPeers }
 
-        for address in peers.shuffled().prefix(20) {
+        // Race peers in parallel batches; the first one to deliver the
+        // metadata wins, so one slow or dead peer cannot block the rest.
+        let candidates = Array(peers.shuffled().prefix(30))
+        var index = 0
+        while index < candidates.count {
             if Task.isCancelled { throw TorrentError.cancelled }
-            do {
-                return try await fetchMetadata(from: address, magnet: magnet)
-            } catch {
-                continue
+            let batch = Array(candidates[index..<min(index + 6, candidates.count)])
+            index += batch.count
+
+            let result = await withTaskGroup(of: TorrentMetadata?.self) { group in
+                for address in batch {
+                    group.addTask {
+                        try? await fetchMetadata(from: address, magnet: magnet)
+                    }
+                }
+                for await metadata in group {
+                    if let metadata {
+                        group.cancelAll()
+                        return metadata
+                    }
+                }
+                return nil
+            }
+            if let result {
+                // Keep the magnet's own trackers for the download itself.
+                return TorrentMetadata(
+                    infoHash: result.infoHash,
+                    name: result.name,
+                    pieceLength: result.pieceLength,
+                    pieceHashes: result.pieceHashes,
+                    files: result.files,
+                    totalLength: result.totalLength,
+                    trackers: magnet.trackers.isEmpty ? trackers : magnet.trackers,
+                    infoData: result.infoData
+                )
             }
         }
         throw TorrentError.metadataFailed
@@ -399,6 +438,7 @@ final class TorrentEngine {
         let supportsExtensions = try await peer.handshake(infoHash: magnet.infoHash)
         guard supportsExtensions else { throw TorrentError.metadataFailed }
         try await peer.sendExtendedHandshake()
+        try? await peer.sendInterested()
 
         var peerMetadataID: UInt8?
         var metadataSize: Int?
