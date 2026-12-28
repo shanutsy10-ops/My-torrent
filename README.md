@@ -70,3 +70,5 @@ AltStore or SideStore, which sign it with your own free Apple ID:
 
 Open the failed step in GitHub Actions, copy the red error text, and
 send it to Muse — it can fix the code and give you updated files.
+
+Build status: retrying after the first run was cancelled while queued.
