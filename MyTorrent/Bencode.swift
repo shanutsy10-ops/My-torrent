@@ -145,6 +145,7 @@ enum TorrentError: LocalizedError {
     case connectionFailed
     case timeout
     case cancelled
+    case detailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -157,6 +158,7 @@ enum TorrentError: LocalizedError {
         case .connectionFailed: return "Peer connection failed."
         case .timeout: return "Connection timed out."
         case .cancelled: return "Cancelled."
+        case .detailed(let message): return message
         }
     }
 }

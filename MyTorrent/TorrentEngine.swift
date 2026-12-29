@@ -382,12 +382,15 @@ final class TorrentEngine {
 
     static func fetchMetadata(for magnet: MagnetLink, onStatus: @Sendable (String) -> Void = { _ in }) async throws -> TorrentMetadata {
         let trackers = magnet.trackers.isEmpty ? fallbackTrackers : magnet.trackers
+        let diagnostics = MetadataDiagnostics()
         // Fast path: public torrent cache usually has the info immediately.
-        onStatus("Getting torrent info…")
-        if let cached = try? await fetchMetadataFromCache(magnet: magnet) {
-            return cached
+        onStatus("Getting torrent info from cache…")
+        do {
+            return try await fetchMetadataFromCache(magnet: magnet)
+        } catch {
+            diagnostics.cacheResult = error.localizedDescription
+            onStatus("Cache: \(diagnostics.cacheResult). Contacting \(trackers.count) tracker(s)…")
         }
-        onStatus("Contacting \(trackers.count) tracker(s)…")
         // left must not be 0 here: trackers treat that as a seeder and may
         // only return leechers, who might not have the torrent info.
         let peers = await TrackerClient.fetchPeers(
@@ -396,9 +399,10 @@ final class TorrentEngine {
             downloaded: 0,
             left: 1
         )
+        diagnostics.peersFound = peers.count
         onStatus("Found \(peers.count) peer(s). Asking for torrent info…")
         guard !peers.isEmpty else {
-            throw TorrentError.noPeers
+            throw TorrentError.detailed(diagnostics.summary())
         }
 
         // Race peers in parallel batches; the first one to deliver the
@@ -408,17 +412,17 @@ final class TorrentEngine {
             let bIsIPv4 = !b.host.contains(":")
             return aIsIPv4 && !bIsIPv4
         }
-        let candidates = Array(sortedPeers.prefix(60))
+        let candidates = Array(sortedPeers.prefix(40))
         var index = 0
         while index < candidates.count {
             if Task.isCancelled { throw TorrentError.cancelled }
-            let batch = Array(candidates[index..<min(index + 8, candidates.count)])
+            let batch = Array(candidates[index..<min(index + 10, candidates.count)])
             index += batch.count
 
             let result: TorrentMetadata? = await withTaskGroup(of: TorrentMetadata?.self) { group -> TorrentMetadata? in
                 for address in batch {
                     group.addTask {
-                        try? await fetchMetadata(from: address, magnet: magnet)
+                        try? await fetchMetadata(from: address, magnet: magnet, diagnostics: diagnostics)
                     }
                 }
                 for await metadata in group {
@@ -446,11 +450,7 @@ final class TorrentEngine {
         // Peers would not share the info. As a last resort, ask a public
         // torrent cache for the metadata by info hash, and verify the hash
         // matches the magnet link before using it.
-        onStatus("Peers didn't give the info. Trying torrent cache…")
-        if let cached = try? await fetchMetadataFromCache(magnet: magnet) {
-            return cached
-        }
-        throw TorrentError.metadataFailed
+        throw TorrentError.detailed(diagnostics.summary())
     }
 
     private static func fetchMetadataFromCache(magnet: MagnetLink) async throws -> TorrentMetadata {
@@ -463,11 +463,12 @@ final class TorrentEngine {
         request.setValue("MyTorrent/1.2", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw TorrentError.metadataFailed
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw TorrentError.detailed("HTTP \(code)")
         }
         let metadata = try TorrentMetadata.fromTorrentFile(data)
         guard metadata.infoHash == magnet.infoHash else {
-            throw TorrentError.metadataFailed
+            throw TorrentError.detailed("hash mismatch")
         }
         return TorrentMetadata(
             infoHash: metadata.infoHash,
@@ -481,12 +482,25 @@ final class TorrentEngine {
         )
     }
 
-    private static func fetchMetadata(from address: PeerAddress, magnet: MagnetLink) async throws -> TorrentMetadata {
+    private static func fetchMetadata(from address: PeerAddress, magnet: MagnetLink, diagnostics: MetadataDiagnostics) async throws -> TorrentMetadata {
         let peer = PeerConnection(address: address)
         defer { peer.close() }
 
-        try await peer.connect(timeout: 8)
-        let supportsExtensions = try await peer.handshake(infoHash: magnet.infoHash)
+        do {
+            try await peer.connect(timeout: 8)
+        } catch {
+            diagnostics.record(error: "connect: \(error.localizedDescription)")
+            throw error
+        }
+        diagnostics.connected += 1
+        let supportsExtensions: Bool
+        do {
+            supportsExtensions = try await peer.handshake(infoHash: magnet.infoHash)
+        } catch {
+            diagnostics.record(error: "handshake: \(error.localizedDescription)")
+            throw error
+        }
+        diagnostics.handshakes += 1
         guard supportsExtensions else { throw TorrentError.metadataFailed }
         try await peer.sendExtendedHandshake()
         try? await peer.sendInterested()
@@ -506,6 +520,9 @@ final class TorrentEngine {
                 }
                 if let size = dict["metadata_size"]?.intValue {
                     metadataSize = Int(size)
+                }
+                if peerMetadataID != nil, metadataSize != nil {
+                    diagnostics.extHandshakes += 1
                 }
             }
         }
@@ -539,6 +556,7 @@ final class TorrentEngine {
                 guard dict["msg_type"]?.intValue == 1,
                       dict["piece"]?.intValue == Int64(piece) else { continue }
 
+                diagnostics.metadataReplies += 1
                 let body = Data(message.payload.dropFirst())
                 let raw = Data(body[parser.index...])
                 let start = piece * blockSize
@@ -571,5 +589,48 @@ final class TorrentEngine {
             group.cancelAll()
             return result
         }
+    }
+}
+
+
+/// Counts how far metadata fetching got, so a failure screenshot shows
+/// exactly which stage stopped instead of a generic error.
+final class MetadataDiagnostics: @unchecked Sendable {
+    private let lock = NSLock()
+    var cacheResult = "not tried"
+    var peersFound = 0
+    private var _connected = 0
+    private var _handshakes = 0
+    private var _extHandshakes = 0
+    private var _metadataReplies = 0
+    private var _lastError = "none"
+
+    var connected: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _connected }
+        set { lock.lock(); _connected = newValue; lock.unlock() }
+    }
+    var handshakes: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _handshakes }
+        set { lock.lock(); _handshakes = newValue; lock.unlock() }
+    }
+    var extHandshakes: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _extHandshakes }
+        set { lock.lock(); _extHandshakes = newValue; lock.unlock() }
+    }
+    var metadataReplies: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _metadataReplies }
+        set { lock.lock(); _metadataReplies = newValue; lock.unlock() }
+    }
+
+    func record(error: String) {
+        lock.lock()
+        _lastError = error
+        lock.unlock()
+    }
+
+    func summary() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return "Info failed. Cache: \(cacheResult). Peers found: \(peersFound), connected: \(_connected), handshake: \(_handshakes), ext: \(_extHandshakes), replies: \(_metadataReplies). Last error: \(_lastError)"
     }
 }
