@@ -51,7 +51,7 @@ struct ContentView: View {
                     .listStyle(.insetGrouped)
                 }
             }
-            .navigationTitle("MyTorrent v1.6")
+            .navigationTitle("MyTorrent v1.7")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {

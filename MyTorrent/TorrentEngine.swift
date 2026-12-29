@@ -455,7 +455,7 @@ final class TorrentEngine {
 
     private static func fetchMetadataFromCache(magnet: MagnetLink) async throws -> TorrentMetadata {
         let hex = magnet.infoHashHex.uppercased()
-        guard let url = URL(string: "https://itorrents.org/torrent/\(hex).torrent") else {
+        guard let url = URL(string: "https://itorrents.net/torrent/\(hex).torrent") else {
             throw TorrentError.metadataFailed
         }
         var request = URLRequest(url: url)
